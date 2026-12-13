@@ -50,6 +50,11 @@ c = config.CFG
 print(c.host, c.port, "已设置" if c.api_key else "首次启动自动生成")
 PY
 )
+# 兜底：万一配置读取为空，不要交给 uvicorn 空字符串（那会变成监听 0.0.0.0）
+[ -n "${HOST:-}" ] || HOST=127.0.0.1
+[ -n "${PORT:-}" ] || PORT=18610
+[ -n "${KEY:-}" ] || KEY="首次启动自动生成"
+
 CHROME=$(./.venv/bin/python -c 'import config;print(config.CFG.chromium)')
 echo "→ 浏览器: ${CHROME}"
 echo "→ API Key: ${KEY}（可在 .env 的 MUSE2API_KEY 查看）"

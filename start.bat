@@ -79,6 +79,11 @@ for /f "tokens=1,2,3*" %%a in ('".venv\Scripts\python.exe" -c "import config;c=c
     set "PORT=%%b"
     set "KEYSTATE=%%c %%d"
 )
+rem fallback: never let uvicorn receive an empty host (that means 0.0.0.0)
+if not defined HOST set "HOST=127.0.0.1"
+if not defined PORT set "PORT=18610"
+if not defined KEYSTATE set "KEYSTATE=auto-generated on first start"
+
 for /f "delims=" %%c in ('".venv\Scripts\python.exe" -c "import config;print(config.CFG.chromium)"') do set "CHROME=%%c"
 
 echo.

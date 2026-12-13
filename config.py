@@ -9,24 +9,33 @@ _DEFAULT_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def _load_dotenv():
-    """自动加载项目根目录下的 .env 文件（不覆盖已存在的系统环境变量）。"""
+    """自动加载 .env 文件（不覆盖已存在的系统环境变量）。
+
+    查找顺序：数据目录（MUSE2API_HOME）下的 .env → 程序目录下的 .env。
+    这样即使把数据目录挪到别的盘（例如 Windows 的 D 盘），程序目录里的
+    .env 依然生效，不会出现「改了配置却不生效、端口/监听地址被悄悄重置」的情况。
+    """
     base = os.environ.get("MUSE2API_HOME") or _DEFAULT_BASE_DIR
-    env_path = os.path.join(base, ".env")
-    if not os.path.isfile(env_path):
-        return
-    try:
-        with open(env_path, encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                v = v.strip().strip("'\"")
-                if k and k not in os.environ:
-                    os.environ[k] = v
-    except OSError:
-        pass
+    candidates = [os.path.join(base, ".env")]
+    if os.path.abspath(base) != os.path.abspath(_DEFAULT_BASE_DIR):
+        candidates.append(os.path.join(_DEFAULT_BASE_DIR, ".env"))
+    for env_path in candidates:
+        if not os.path.isfile(env_path):
+            continue
+        try:
+            with open(env_path, encoding="utf-8") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    k = k.strip()
+                    v = v.strip().strip("'\"")
+                    # 先读到的优先：数据目录的 .env 覆盖程序目录的 .env
+                    if k and k not in os.environ:
+                        os.environ[k] = v
+        except OSError:
+            pass
 
 
 _load_dotenv()
@@ -111,7 +120,7 @@ def _default_extra_path() -> str:
 @dataclass
 class Config:
     base_dir: str = field(default_factory=lambda: _env("MUSE2API_HOME", _DEFAULT_BASE_DIR))
-    host: str = field(default_factory=lambda: _env("MUSE2API_HOST", "0.0.0.0"))
+    host: str = field(default_factory=lambda: _env("MUSE2API_HOST", "127.0.0.1"))
     port: int = field(default_factory=lambda: int(_env("MUSE2API_PORT", "18610")))
 
     # 浏览器
