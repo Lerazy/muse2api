@@ -1,7 +1,7 @@
 {
   "version": "1.6.11",
   "updated_at": "2026-11-15",
-  "repo": "https://github.com/Lerazy/muse2api-portable",
+  "repo": "https://github.com/Lerazy/muse2api",
   "highlights": [
     "便携版：跨平台启动脚本、Windows 路径/Cookie 兼容、UTF-8 编码修正、ffmpeg 可配置。",
     "修复工作区暂未分配时丢弃新 Cookie 的问题；保存轮换后的登录态，但不把未确认会话标成成功。",

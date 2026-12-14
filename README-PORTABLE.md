@@ -83,8 +83,8 @@ http://127.0.0.1:18610/admin?key=m2a_你的密钥
 ## 五、换电脑 / 新机器怎么装
 
 ```bash
-git clone https://github.com/Lerazy/muse2api-portable.git
-cd muse2api-portable
+git clone https://github.com/Lerazy/muse2api.git
+cd muse2api
 ```
 
 然后 Windows 双击 `start.bat`，macOS 双击 `start.command`。
