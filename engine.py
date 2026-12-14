@@ -1030,10 +1030,13 @@ class MuseEngine:
     _ATT_JS = (
         "(function(){"
         "var list = []; var seen = new Set();"
-        "function addEl(el, tid){"
+        "function addEl(el, tid, loose){"
         "  if(!el || seen.has(el)) return;"
         "  seen.add(el);"
-        "  if(el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]')) return;"
+        # 宽松模式只排除输入框（用户上传素材所在区域），其余容器一律认，
+        # 用于全页 <video> 兜底扫描；严格模式保留原有的用户气泡排除。
+        "  var bad = loose ? el.closest('form') : el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]');"
+        "  if(bad) return;"
         "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
         "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
         "  var isVid = (tid || '').includes('video') || !!v;"
@@ -1045,6 +1048,7 @@ class MuseEngine:
         "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
         "      hasVideo: !!v,"
         "      hasImg: !!img,"
+        "      vidHint: (tid || '').indexOf('video') >= 0,"
         "      src: src,"
         "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
         "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
@@ -1057,6 +1061,18 @@ class MuseEngine:
         "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video').forEach(function(m){"
         "  var s = m.currentSrc || m.src || '';"
         "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
+        "});"
+        # 兜底扫描：muse 改版后真正的 <video> 会挂在附件容器之外（如 hatch-muse-charm-media），
+        # 只认容器选择器会漏掉成品，这里对全页 <video> 再扫一遍。
+        "document.querySelectorAll('video').forEach(function(v){"
+        "  var host = v.closest('[data-testid]');"
+        "  var tid = host ? (host.getAttribute('data-testid')||'') : '';"
+        "  var w = v.videoWidth||0, h = v.videoHeight||0;"
+        "  if(!w || !h) return;"
+        "  if(w < 96 || h < 96) return;"
+        "  var s = v.currentSrc || v.src || '';"
+        "  if(!s || s.includes('avatar') || s.includes('emoji')) return;"
+        "  addEl(v, tid || 'video', true);"
         "});"
         "return JSON.stringify(list);"
         "})()"
@@ -1272,11 +1288,14 @@ class MuseEngine:
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）；
+                    # 另外允许「视频容器 + 新出的 blob 封面」作为候选，后续取字节时
+                    # 会校验真实类型，是封面图就跳过继续等。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
+                        or (bool(a.get("vidHint")) and bool(src) and src not in baseline_sources)
                     )
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
@@ -1292,7 +1311,8 @@ class MuseEngine:
                 # 视频任务禁止用封面 src 冒充成品；无 vSrc 时仅接受显式视频后缀的 src
                 if expect == "video":
                     check_src = v_src if v_src else (
-                        src if src.endswith((".mp4", ".webm", ".mov")) else ""
+                        src if (src.endswith((".mp4", ".webm", ".mov"))
+                                or att.get("vidHint")) else ""
                     )
                 else:
                     check_src = src
@@ -1971,6 +1991,11 @@ class MuseEngine:
                     f.write(data)
                 kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
                 if expect == "video" and kind != "video":
+                    if att.get("vidHint") and not att.get("vSrc"):
+                        log.warning("命中的是视频容器封面图，继续等待真正的视频: %s", (selected_src or "")[:80])
+                        baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                        time.sleep(0.6)
+                        continue
                     raise MuseGenerationError(f"期望生成视频，但提取成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
@@ -1979,6 +2004,11 @@ class MuseEngine:
 
             path = self._download_fallback(selected_src)
             if not path:
+                if att.get("vidHint") and not att.get("vSrc"):
+                    log.warning("视频容器暂无可取回的字节，继续等待真正的视频: %s", (selected_src or "")[:80])
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.6)
+                    continue
                 raise MuseGenerationError("已生成但未能取回文件")
             with open(path, "rb") as f:
                 digest = hashlib.sha256(f.read()).hexdigest()
@@ -1994,6 +2024,11 @@ class MuseEngine:
             shutil.move(path, dst)
             kind = "video" if ext in (".mp4", ".webm", ".mov") else "image"
             if expect == "video" and kind != "video":
+                if att.get("vidHint") and not att.get("vSrc"):
+                    log.warning("命中的是视频容器封面图，继续等待真正的视频: %s", (selected_src or "")[:80])
+                    baseline_sources |= {att.get(k) for k in ("src", "vSrc", "iSrc") if att.get(k)}
+                    time.sleep(0.6)
+                    continue
                 raise MuseGenerationError(f"期望生成视频，但下载成品类型为图片 ({ext})，拒绝以图片冒充视频交付")
             return {"path": dst, "filename": name, "size": os.path.getsize(dst), "ext": ext, "mime": "",
                     "kind": kind,
