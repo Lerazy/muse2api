@@ -1320,12 +1320,35 @@ class MuseEngine:
         return (v.currentSrc || v.src || '') || '';
     })()"""
 
+    def _preview_alts(self) -> list:
+        """弹层里可用的视频源，下载链接排在最前（原文件优先于播放流）。"""
+        try:
+            raw = self.page.js(self._PREVIEW_ALTS_JS)
+            items = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        except Exception:  # noqa: BLE001
+            return []
+        if not isinstance(items, list):
+            return []
+        rank = {"download": 0, "download-button": 1, "source": 2, "playing": 3}
+        items = [i for i in items if isinstance(i, dict) and i.get("url")]
+        items.sort(key=lambda i: rank.get(i.get("kind"), 9))
+        out, seen = [], set()
+        for i in items:
+            u = i["url"]
+            if u in seen:
+                continue
+            seen.add(u)
+            out.append(u)
+        return out
+
     def _open_video_preview(self, wait: float = 25.0) -> str:
         """点开结果卡片，让 Muse 在播放器里挂出真视频，返回其 src。"""
+        self._preview_srcs = []
         try:
             self._scroll_bottom()
             state = self.page.js(self._OPEN_PREVIEW_JS)
             if state == "has-video":
+                self._preview_srcs = self._preview_alts()
                 return self.page.js(self._PREVIEW_SRC_JS) or ""
             if state != "clicked":
                 return ""
@@ -1335,11 +1358,113 @@ class MuseEngine:
                 src = self.page.js(self._PREVIEW_SRC_JS)
                 if src:
                     log.info("已打开结果卡片，取到真视频源: %s", str(src)[:80])
+                    self._preview_srcs = self._preview_alts()
                     return str(src)
             log.warning("点开结果卡片后仍未挂出视频元素")
         except Exception as exc:  # noqa: BLE001
             log.warning("打开结果卡片失败: %s", exc)
         return ""
+
+    _PREVIEW_ALTS_JS = r"""(function(){
+        var out = [], seen = {};
+        function push(u, kind){
+          if (!u || seen[u]) return;
+          seen[u] = 1;
+          out.push({url: u, kind: kind});
+        }
+        var d = document.querySelector('[role="dialog"]');
+        var root = d || document;
+        // 下载入口给的是原文件，优先
+        [].forEach.call(root.querySelectorAll('a[download],a[href]'), function(a){
+          var h = a.getAttribute('href') || '';
+          var txt = (a.getAttribute('download') || '') + ' ' + (a.innerText || '') + ' ' + (a.getAttribute('aria-label') || '');
+          if (/下载|download/i.test(txt) || /\/download/i.test(h)) push(h, 'download');
+        });
+        [].forEach.call(root.querySelectorAll('button,[role="button"]'), function(b){
+          var txt = (b.innerText || '') + ' ' + (b.getAttribute('aria-label') || '') + ' ' + (b.title || '');
+          if (!/下载|download|原图|原片|original/i.test(txt)) return;
+          var h = b.getAttribute('data-href') || b.getAttribute('href') || '';
+          if (h) push(h, 'download-button');
+        });
+        var v = root.querySelector('video');
+        if (v) {
+          [].forEach.call(v.querySelectorAll('source'), function(s){ push(s.src || s.getAttribute('src'), 'source'); });
+          push(v.currentSrc || v.src || '', 'playing');
+        }
+        return JSON.stringify(out);
+    })()"""
+
+    def _ffprobe_bin(self) -> str:
+        """优先用 ffmpeg 同目录的 ffprobe，其次走 PATH。找不到返回空串。"""
+        cfgtuple = getattr(self, "cfg", None)
+        ff = (getattr(cfgtuple, "ffmpeg", "") or "") if cfgtuple is not None else ""
+        if not ff:
+            ff = shutil.which("ffmpeg") or ""
+        if ff:
+            cand = os.path.join(os.path.dirname(ff),
+                                os.path.basename(ff).replace("ffmpeg", "ffprobe"))
+            if os.path.exists(cand):
+                return cand
+        return shutil.which("ffprobe") or ""
+
+    def _probe_video_size(self, data: bytes) -> tuple[int, int]:
+        """用 ffprobe 读真实分辨率；拿不到就返回 (0, 0)，不阻断主流程。"""
+        probe = self._ffprobe_bin()
+        if not probe or not data:
+            return 0, 0
+        tmp = ""
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
+                f.write(data)
+                tmp = f.name
+            out = subprocess.run(
+                [probe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height", "-of", "csv=p=0", tmp],
+                capture_output=True, text=True, timeout=30,
+            ).stdout.strip()
+            first = out.splitlines()[0] if out else ""
+            if "," in first:
+                w, h = first.split(",")[:2]
+                return int(float(w)), int(float(h))
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return 0, 0
+
+    def _extract_best_video(self, srcs: list, min_width: int = 640):
+        """按候选源逐个取字节，取分辨率最高的那个；拿到 ≥min_width 就提前收敛。
+
+        弹层里可能同时存在「播放流」和「下载原文件」两种源，播放流有时是转码后的
+        低清版本，这里用 ffprobe 实测分辨率后挑最优，保证交付的是原画质。
+        """
+        best = None
+        for src in srcs:
+            if not src:
+                continue
+            try:
+                data, mime, url = self.extract_bytes(src, expect="video")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("取回视频源失败(%s): %s", str(src)[:60], exc)
+                continue
+            if not data:
+                continue
+            w, h = self._probe_video_size(data)
+            px = w * h
+            if best is None or px > best[0]:
+                best = (px, data, mime, url, w, h)
+            if w >= min_width:
+                log.info("取到视频源 %s：%sx%s（%d 字节），采用原画", str(src)[:60], w, h, len(data))
+                break
+        if best and best[4]:
+            log.info("视频源择优结果：%sx%s（%d 字节）", best[4], best[5], len(best[1]))
+        elif best:
+            log.warning("未能读出分辨率，使用首个可用视频源（%d 字节）", len(best[1]))
+        return best
 
     _CLOSE_PREVIEW_JS = r"""(function(){
         var d = document.querySelector('[role="dialog"]');
@@ -2143,6 +2268,7 @@ class MuseEngine:
 
     def _generate_attached(self, prompt: str, expect: str, deadline: float,
                            on_progress, stop_event, upload_hashes: set) -> dict:
+        self._preview_srcs = []          # 每次生成都重新收集，避免串用上一次的来源
         atts_before = self.attachments()
         baseline_sources = {a.get(k) for a in atts_before for k in ("src", "vSrc", "iSrc") if a.get(k)}
         base = atts_before[-1] if atts_before else {}
@@ -2167,11 +2293,26 @@ class MuseEngine:
                 raise MuseGenerationError("等待生成超时，未出现新的生成结果")
 
             data = mime = url = None
+            probed_w = probed_h = 0
             selected_src = (att.get("vSrc") if expect == "video" else None) or att.get("src") or ""
-            try:
-                data, mime, url = self.extract_bytes(selected_src, expect=expect)
-            except Exception:  # noqa: BLE001
-                self._debug_dump("extract-fail")
+            if expect == "video":
+                # 依次尝试：容器内视频源 → 弹层里的下载原文件 / 播放流，取分辨率最高的
+                cands = [att.get("vSrc") or "", selected_src] + list(getattr(self, "_preview_srcs", None) or [])
+                cands = [c for c in dict.fromkeys(cands) if c]
+                best = self._extract_best_video(cands)
+                if best:
+                    _, data, mime, url, probed_w, probed_h = best
+                    selected_src = url or selected_src
+                    if probed_w and probed_w < 640:
+                        log.warning("成品分辨率 %sx%s 低于 640 宽，可能是转码流；弹层里若有下载原文件会优先取",
+                                    probed_w, probed_h)
+                else:
+                    self._debug_dump("extract-fail")
+            else:
+                try:
+                    data, mime, url = self.extract_bytes(selected_src, expect=expect)
+                except Exception:  # noqa: BLE001
+                    self._debug_dump("extract-fail")
 
             if data and hashlib.sha256(data).hexdigest() in upload_hashes:
                 log.warning("命中的附件是本次上传的参考素材，忽略并继续等待: %s", selected_src[:80])
@@ -2196,7 +2337,7 @@ class MuseEngine:
                 return {"path": dst, "filename": name, "size": len(data), "ext": ext, "mime": mime,
                         "kind": kind,
                         "via": "blob", "attachment": att.get("tid"),
-                        "w": att.get("w"), "h": att.get("h")}
+                        "w": probed_w or att.get("w"), "h": probed_h or att.get("h")}
 
             path = self._download_fallback(selected_src)
             if not path:
