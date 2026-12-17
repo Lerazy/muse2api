@@ -1027,56 +1027,89 @@ class MuseEngine:
         return out
 
     # ---------------- 附件（生成结果） ----------------
-    _ATT_JS = (
-        "(function(){"
-        "var list = []; var seen = new Set();"
-        "function addEl(el, tid, loose){"
-        "  if(!el || seen.has(el)) return;"
-        "  seen.add(el);"
-        # 宽松模式只排除输入框（用户上传素材所在区域），其余容器一律认，
-        # 用于全页 <video> 兜底扫描；严格模式保留原有的用户气泡排除。
-        "  var bad = loose ? el.closest('form') : el.closest('form, [class*=chat-user-bubble], [class*=\"group/msg\"]');"
-        "  if(bad) return;"
-        "  var v = el.querySelector('video') || (el.tagName === 'VIDEO' ? el : null);"
-        "  var img = el.querySelector('img') || (el.tagName === 'IMG' ? el : null);"
-        "  var isVid = (tid || '').includes('video') || !!v;"
-        "  var primary = isVid ? (v || img) : (img || v);"
-        "  var src = primary ? (primary.currentSrc || primary.src || '') : '';"
-        "  if(src && !seen.has(src)){"
-        "    seen.add(src);"
-        "    list.push({"
-        "      tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),"
-        "      hasVideo: !!v,"
-        "      hasImg: !!img,"
-        "      vidHint: (tid || '').indexOf('video') >= 0,"
-        "      src: src,"
-        "      vSrc: v ? (v.currentSrc || v.src || '') : '',"
-        "      iSrc: img ? (img.currentSrc || img.src || '') : '',"
-        "      w: primary ? (primary.videoWidth || primary.naturalWidth || 0) : 0,"
-        "      h: primary ? (primary.videoHeight || primary.naturalHeight || 0) : 0"
-        "    });"
-        "  }"
-        "}"
-        "document.querySelectorAll('[data-testid^=\"hatch-chat-attachment-presentation-\"]').forEach(function(a){ addEl(a, a.getAttribute('data-testid')); });"
-        "document.querySelectorAll('div[class*=\"hatch-agent-bubble-bg\"] img, div[class*=\"hatch-agent-bubble-bg\"] video').forEach(function(m){"
-        "  var s = m.currentSrc || m.src || '';"
-        "  if(s && !s.includes('avatar') && !s.includes('emoji')) addEl(m.parentElement || m, 'agent-media');"
-        "});"
-        # 兜底扫描：muse 改版后真正的 <video> 会挂在附件容器之外（如 hatch-muse-charm-media），
-        # 只认容器选择器会漏掉成品，这里对全页 <video> 再扫一遍。
-        "document.querySelectorAll('video').forEach(function(v){"
-        "  var host = v.closest('[data-testid]');"
-        "  var tid = host ? (host.getAttribute('data-testid')||'') : '';"
-        "  var w = v.videoWidth||0, h = v.videoHeight||0;"
-        "  if(!w || !h) return;"
-        "  if(w < 96 || h < 96) return;"
-        "  var s = v.currentSrc || v.src || '';"
-        "  if(!s || s.includes('avatar') || s.includes('emoji')) return;"
-        "  addEl(v, tid || 'video', true);"
-        "});"
-        "return JSON.stringify(list);"
-        "})()"
-    )
+    # 只认「真正的成品」，同时排除头像/吉祥物等装饰性媒体。
+    # 判定要同时用结构和几何两块信息：muse 改版后吉祥物动画也是一个 <video>，
+    # 单靠“页面上有没有 <video>”一定会误抓。
+    _ATT_JS = r"""
+    (function(){
+      var out = [], seenEl = new Set();
+      var bubbles = [].slice.call(document.querySelectorAll('div[class*="hatch-agent-bubble-bg"]'));
+
+      function bubbleIndex(el){
+        for (var i = bubbles.length - 1; i >= 0; i--) { if (bubbles[i].contains(el)) return i; }
+        return -1;
+      }
+      function fixedish(el){
+        var n = el, d = 0;
+        while (n && n.nodeType === 1 && d < 12) {
+          if (getComputedStyle(n).position === 'fixed') return true;
+          n = n.parentElement; d++;
+        }
+        return false;
+      }
+      function add(el, tid, kind, loose){
+        if (!el || seenEl.has(el)) return;
+        if (el.closest('form')) return;
+        if (!loose && el.closest('[class*="chat-user-bubble"]')) return;
+        var v = el.tagName === 'VIDEO' ? el : el.querySelector('video');
+        var img = el.tagName === 'IMG' ? el : el.querySelector('img');
+        var t = (tid || '').toLowerCase();
+        var isVid = kind === 'video' || !!v || t.indexOf('video') >= 0;
+        var p = isVid ? (v || img) : (img || v);
+        if (!p) return;
+        var src = p.currentSrc || p.src || '';
+        if (!src) return;
+        seenEl.add(el);
+        if (out.length >= 60) return;
+        var r = p.getBoundingClientRect ? p.getBoundingClientRect() : { width: 0, height: 0 };
+        var entry = {
+          tid: tid || el.getAttribute('data-testid') || (isVid ? 'video' : 'image'),
+          hasVideo: !!v,
+          hasImg: !!img,
+          vidHint: t.indexOf('video') >= 0,
+          src: src,
+          vSrc: v ? (v.currentSrc || v.src || '') : '',
+          iSrc: img ? (img.currentSrc || img.src || '') : '',
+          w: p.videoWidth || p.naturalWidth || 0,
+          h: p.videoHeight || p.naturalHeight || 0,
+          cssW: Math.round(r.width || 0),
+          cssH: Math.round(r.height || 0),
+          loop: !!(v && v.loop),
+          muted: !!(v && v.muted),
+          controls: !!(v && v.controls),
+          dur: (v && isFinite(v.duration)) ? Math.round(v.duration * 10) / 10 : 0,
+          inMsg: !!p.closest('[class*="group/msg"],[class*="chat-scroll"],[class*="message-list"],[class*="chat-message"],[class*="conversation"]'),
+          fixed: fixedish(p),
+          deco: !!p.closest('[class*="avatar"],[class*="Avatar"],[class*="charm"],[class*="mascot"],[class*="sticker"],[class*="emoji"],[class*="decoration"],[class*="logo"]'),
+          bi: bubbleIndex(p)
+        };
+        // 同一个资源会被三条路径重复采集（附件容器 / 气泡内媒体 / 全页兜底），
+        // 按 src 合并，保留信息最全的那一条，避免重复项干扰排序。
+        var rank = function(x){
+          return (x.tid.indexOf('hatch-chat-attachment-presentation') === 0 ? 4 : 0)
+               + (x.tid === 'agent-media' ? 3 : 0)
+               + (x.hasVideo ? 1 : 0);
+        };
+        var dup = out.filter(function(x){ return x.src === src; })[0];
+        if (dup) { if (rank(entry) > rank(dup)) { for (var k in entry) dup[k] = entry[k]; } return; }
+        out.push(entry);
+      }
+
+      document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-"]').forEach(function(a){
+        add(a, a.getAttribute('data-testid'), null, false);
+      });
+      document.querySelectorAll('div[class*="hatch-agent-bubble-bg"] img, div[class*="hatch-agent-bubble-bg"] video').forEach(function(m){
+        add(m.parentElement || m, 'agent-media', null, true);
+      });
+      // 全页兜底：成品可能不在附件容器里，但必须有已解码尺寸，且后面会被几何/装饰规则过滤
+      document.querySelectorAll('video').forEach(function(v){
+        if (!(v.videoWidth || 0) || !(v.videoHeight || 0)) return;
+        var host = v.closest('[data-testid]');
+        add(v, host ? (host.getAttribute('data-testid') || 'video') : 'video', 'video', true);
+      });
+      return JSON.stringify(out);
+    })()
+    """
 
     def attachments(self) -> list[dict]:
         try:
@@ -1257,6 +1290,30 @@ class MuseEngine:
         except Exception:  # noqa: BLE001
             pass
 
+    @staticmethod
+    def _is_result_video(att: dict) -> bool:
+        """判断一个候选附件是不是「用户要的成片」，而不是页面装饰。
+
+        muse 首页、消息头像、角标都有循环播放的品牌吉祥物动画，它们同样是
+        <video> 且有真实尺寸，只能靠结构（fixed / 类名）和几何（渲染宽度、
+        是否 loop+muted 且无控件）区分。
+        """
+        css_w = att.get("cssW") or 0
+        tid = (att.get("tid") or "").lower()
+        if att.get("fixed") or att.get("deco"):
+            return False
+        if css_w and css_w < 160:
+            return False
+        # 循环 + 静音 + 无控件，且尺寸小或本身极短（<3 秒）→ 品牌动画
+        if att.get("loop") and att.get("muted") and not att.get("controls"):
+            if css_w < 260 or (att.get("dur") or 0) < 3:
+                return False
+        # 既不在回复气泡里、也不在附件容器/消息列表里 → 空状态大图、落地页宣传片之类
+        if (att.get("bi", -1) or -1) < 0 and not att.get("inMsg") \
+                and not tid.startswith("hatch-chat-attachment-presentation"):
+            return False
+        return True
+
     def _wait_attachment(self, baseline_src: str, timeout: int, expect: str,
                          on_progress=None, base_agent_cnt: int = 0,
                          base_att_cnt: int = 0, stop_event=None, baseline_sources=None) -> dict | None:
@@ -1266,6 +1323,7 @@ class MuseEngine:
         stable_src, stable_n = "", 0
         last_txt, txt_stable = "", 0
         refusal_last, refusal_stable = "", 0
+        _noise_seen, _picked_seen = set(), set()
         seen_stop = False
         previous_state = None
         last_activity = t_start
@@ -1289,20 +1347,44 @@ class MuseEngine:
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
                     # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）；
-                    # 另外允许「视频容器 + 新出的 blob 封面」作为候选，后续取字节时
-                    # 会校验真实类型，是封面图就跳过继续等。
+                    # 「视频容器 + 新出的 blob 封面」也先当候选，取字节时会校验真实类型。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
                         or (bool(a.get("vidHint")) and bool(src) and src not in baseline_sources)
                     )
+                    # 发送前页面上就存在的媒体一定是旧内容（历史消息、常驻动画），
+                    # 无论它是不是 <video> 都不可能是本次成品。
+                    if is_match and src and src in baseline_sources:
+                        is_match = False
+                    if is_match:
+                        is_match = self._is_result_video(a)
+                        if not is_match and a.get("src") not in _noise_seen:
+                            _noise_seen.add(a.get("src"))
+                            log.warning("跳过装饰性视频（非生成结果）: tid=%s cssW=%s loop=%s muted=%s fixed=%s deco=%s",
+                                        a.get("tid"), a.get("cssW"), a.get("loop"), a.get("muted"),
+                                        a.get("fixed"), a.get("deco"))
                 else:
                     is_match = ("image" in tid) or (not has_video and not src.endswith((".mp4", ".webm", ".mov")))
                 if is_match:
                     matching_atts.append(a)
 
+            # 成品优先出现在本次回复新建的气泡里（编号 >= 发送前的气泡数），
+            # 再按「有控件 > 面积大」排序，避免被同页其它媒体抢走。
+            if expect == "video" and matching_atts:
+                matching_atts.sort(key=lambda x: (
+                    1 if (x.get("bi", -1) or -1) >= base_agent_cnt else 0,
+                    1 if x.get("controls") else 0,
+                    (x.get("cssW") or 0) * (x.get("cssH") or 0),
+                ))
+
             att = matching_atts[-1] if matching_atts else None
+            if att and expect == "video" and att.get("src") not in _picked_seen:
+                _picked_seen.add(att.get("src"))
+                log.info("候选中确认视频成品: tid=%s cssW=%s bi=%s loop=%s ctl=%s dur=%s",
+                         att.get("tid"), att.get("cssW"), att.get("bi"),
+                         att.get("loop"), att.get("controls"), att.get("dur"))
             if att:
                 src = att.get("src") or ""
                 v_src = att.get("vSrc") or ""
