@@ -75,6 +75,27 @@ _GENERIC_MIMES = {"", "application/octet-stream", "binary/octet-stream",
                   "application/binary", "application/unknown"}
 
 
+_UI_VIDEO_HINTS = ("/videos/avatars/", "avatar", "emoji", "status-panel", "charm-avatar")
+
+
+def is_ui_video(tid: str, src: str, v_src: str) -> bool:
+    """Muse 界面自身循环播放的吉祥物/头像动画（状态面板、顶部身份位），不是生成成品。
+
+    Muse 会在右上角 hatch-status-panel 与顶部头像位用 <video> 播放
+    https://muse.ai/videos/avatars/hatch.mp4（480x480、约 4.96 秒）。
+    这些元素会被全页 <video> 兜底扫描命中，过去被当成成品取回，
+    表现为「任何提示词都返回同一个吉祥物片段」。
+    """
+    for text in (tid or "", src or "", v_src or ""):
+        low = text.lower()
+        if not low:
+            continue
+        for hint in _UI_VIDEO_HINTS:
+            if hint in low:
+                return True
+    return False
+
+
 def reference_kind(mime: str) -> str:
     """image / video / audio / document。"""
     head = (mime or "").split("/", 1)[0]
@@ -1078,6 +1099,7 @@ class MuseEngine:
           muted: !!(v && v.muted),
           controls: !!(v && v.controls),
           dur: (v && isFinite(v.duration)) ? Math.round(v.duration * 10) / 10 : 0,
+          inDialog: !!p.closest('[role=\"dialog\"],dialog'),
           inMsg: !!p.closest('[class*="group/msg"],[class*="chat-scroll"],[class*="message-list"],[class*="chat-message"],[class*="conversation"]'),
           fixed: fixedish(p),
           deco: !!p.closest('[class*="avatar"],[class*="Avatar"],[class*="charm"],[class*="mascot"],[class*="sticker"],[class*="emoji"],[class*="decoration"],[class*="logo"]'),
@@ -1271,6 +1293,73 @@ class MuseEngine:
         atts = self.attachments()
         return atts[-1] if atts else None
 
+    @staticmethod
+    def _video_placeholder(a: dict) -> bool:
+        """结果卡片只渲染了封面图、真视频还没挂载的状态。"""
+        tid = (a.get("tid") or "").lower()
+        if "presentation-video" not in tid:
+            return False
+        return not a.get("hasVideo") and not (a.get("vSrc") or "")
+
+    _OPEN_PREVIEW_JS = r"""(function(){
+        var list = document.querySelectorAll('[data-testid^="hatch-chat-attachment-presentation-video"]');
+        if(!list.length) return 'none';
+        var a = list[list.length-1];
+        if(a.querySelector('video')) return 'has-video';
+        var w = a.querySelector('[data-hatch-video-wrapper]') || a.querySelector('[role="button"]');
+        if(!w) return 'no-wrapper';
+        w.scrollIntoView({block:'center'});
+        w.click();
+        return 'clicked';
+    })()"""
+
+    _PREVIEW_SRC_JS = r"""(function(){
+        var d = document.querySelector('[role="dialog"]');
+        var v = d ? d.querySelector('video') : null;
+        if(!v) return '';
+        return (v.currentSrc || v.src || '') || '';
+    })()"""
+
+    def _open_video_preview(self, wait: float = 25.0) -> str:
+        """点开结果卡片，让 Muse 在播放器里挂出真视频，返回其 src。"""
+        try:
+            self._scroll_bottom()
+            state = self.page.js(self._OPEN_PREVIEW_JS)
+            if state == "has-video":
+                return self.page.js(self._PREVIEW_SRC_JS) or ""
+            if state != "clicked":
+                return ""
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                time.sleep(1.0)
+                src = self.page.js(self._PREVIEW_SRC_JS)
+                if src:
+                    log.info("已打开结果卡片，取到真视频源: %s", str(src)[:80])
+                    return str(src)
+            log.warning("点开结果卡片后仍未挂出视频元素")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("打开结果卡片失败: %s", exc)
+        return ""
+
+    _CLOSE_PREVIEW_JS = r"""(function(){
+        var d = document.querySelector('[role="dialog"]');
+        if(!d) return 'none';
+        var b = [].slice.call(d.querySelectorAll('button')).find(function(x){
+            var s = (x.getAttribute('aria-label')||'') + ' ' + (x.innerText||'');
+            return /关闭|close|返回|back/i.test(s);
+        });
+        if(b){ b.click(); return 'button'; }
+        document.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', keyCode:27, which:27, bubbles:true}));
+        return 'escape';
+    })()"""
+
+    def _close_video_preview(self):
+        """关闭播放器弹层，避免遮挡输入框影响下一次生成。"""
+        try:
+            self.page.js(self._CLOSE_PREVIEW_JS)
+        except Exception:  # noqa: BLE001
+            pass
+
     def _scroll_bottom(self):
         """滚到聊天底部。muse.ai 的聊天滚动容器是内层 div（不是 document），
         虚拟列表按滚动位置渲染节点 —— 不滚到底，新消息根本不在 DOM 里。"""
@@ -1300,6 +1389,10 @@ class MuseEngine:
         """
         css_w = att.get("cssW") or 0
         tid = (att.get("tid") or "").lower()
+        # 点开结果卡片后，真视频挂在 [role=dialog] 播放器里。弹层本身通常是
+        # fixed 定位、也不在消息气泡内，不能套用下面的排除规则。
+        if att.get("inDialog"):
+            return True
         if att.get("fixed") or att.get("deco"):
             return False
         if css_w and css_w < 160:
@@ -1329,12 +1422,25 @@ class MuseEngine:
         last_activity = t_start
         progress_sent = 0
         resent = False
+        preview_tries = 0
         while time.time() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise MuseGenerationError("客户端已断开连接，终止生成任务")
             time.sleep(0.6)
             self._scroll_bottom()
             atts = self.attachments()
+            # Muse 的结果卡片默认只挂封面图（data-hatch-video-ready="false"），
+            # 真正的 <video>（1280x720 等）要点开卡片、在弹出的播放器里才会挂载。
+            # 卡片本身不是成品，这里主动点开，让真视频进入 DOM 后再取字节。
+            if expect == "video" and preview_tries < 3:
+                if any(self._video_placeholder(a) for a in atts):
+                    preview_tries += 1
+                    # 点开等待不能吃掉整个任务预算
+                    wait = min(25.0, max(3.0, deadline - time.time()))
+                    if self._open_video_preview(wait=wait):
+                        atts = self.attachments()
+                    else:
+                        self._close_video_preview()
             # 严格按期望类型挑选附件，绝不接受跨模态兜底（如将视频请求降级为图片封面）
             matching_atts = []
             for a in atts:
@@ -1343,16 +1449,21 @@ class MuseEngine:
                 src = a.get("src") or ""
                 v_src = a.get("vSrc") or ""
                 if expect == "video":
+                    # 界面自身的吉祥物头像动画（status-panel / avatars/hatch.mp4）
+                    # 不是成品，必须剔除，否则会稳定返回同一个吉祥物片段。
+                    if is_ui_video(tid, src, v_src):
+                        continue
                     # tid 含 "video" 不足以命中：muse 会先把 data-testid 标成
                     # ...-presentation-video，此时 <video> 可能尚未挂上，_ATT_JS 的
                     # primary = v || img 会退回封面 img，src/w/h 全是静帧。
-                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）；
-                    # 「视频容器 + 新出的 blob 封面」也先当候选，取字节时会校验真实类型。
+                    # 只认真正的视频源（vSrc / hasVideo / 视频扩展名）。
+                    # 只挂封面的卡片不算：Muse 的结果卡片默认不挂载 <video>，
+                    # 由上面的点开逻辑负责让它把真视频挂出来，这里继续等即可，
+                    # 否则会把封面静帧当成品反复去取。
                     is_match = (
                         has_video
                         or bool(v_src)
                         or src.endswith((".mp4", ".webm", ".mov"))
-                        or (bool(a.get("vidHint")) and bool(src) and src not in baseline_sources)
                     )
                     # 发送前页面上就存在的媒体一定是旧内容（历史消息、常驻动画），
                     # 无论它是不是 <video> 都不可能是本次成品。
@@ -1374,6 +1485,7 @@ class MuseEngine:
             # 再按「有控件 > 面积大」排序，避免被同页其它媒体抢走。
             if expect == "video" and matching_atts:
                 matching_atts.sort(key=lambda x: (
+                    1 if x.get("inDialog") else 0,
                     1 if (x.get("bi", -1) or -1) >= base_agent_cnt else 0,
                     1 if x.get("controls") else 0,
                     (x.get("cssW") or 0) * (x.get("cssH") or 0),
@@ -2024,6 +2136,8 @@ class MuseEngine:
             return self._generate_attached(prompt, expect, deadline, on_progress,
                                            stop_event, (upload or {}).get("hashes") or set())
         finally:
+            if expect == "video":
+                self._close_video_preview()
             if upload:
                 shutil.rmtree(upload["dir"], ignore_errors=True)
 
